@@ -1,0 +1,326 @@
+---
+title: "DATA 607 - NASA API: Near-Earth Asteroid Analysis"
+author: "Osama Siddiqui"
+format:
+  html:
+    toc: true
+    toc-location: right
+    code-fold: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+## Introduction
+
+For this assignment, I will be using NASA's Near Earth Object Web Service (NeoWs) API to explore asteroids passing near Earth. I selected NASA's API as an alternative to the New York Times API due to account registration and authentication issues with the NYT developer portal.
+
+## Research Question
+
+How do potentially hazardous asteroids differ from non-hazardous asteroids in terms of estimated diameter, relative velocity, and distance from Earth?
+
+## Approach
+
+I retrieved seven days of asteroid data using an authenticated HTTP GET request, parsed the JSON response, and transformed the nested records into a tidy data frame. I then compared median diameter, velocity, and miss distance by hazard classification.
+
+## Required Libraries
+
+```{r}
+library(httr)
+library(jsonlite)
+library(tidyverse)
+library(knitr)
+```
+
+## API Authentication
+
+The API key is stored in a local environment variable named `NASA_API_KEY`. To reproduce the request, configure this variable in your own `.Renviron` file and restart R. The key is not included in this report.
+
+```{r}
+api_key <- Sys.getenv("NASA_API_KEY")
+
+# Verify that the API key is configured
+if (!nzchar(api_key)) {
+  stop("NASA API key has not been configured.")
+}
+```
+
+## Data Acquisition
+
+NASA’s NeoWs feed endpoint returns near-Earth asteroid approach records grouped by date. The request uses the following parameters:
+
+| Parameter       | Value                                   |
+|-----------------|-----------------------------------------|
+| Endpoint        | `https://api.nasa.gov/neo/rest/v1/feed` |
+| Method          | GET                                     |
+| `start_date`    | 2026-12-01                              |
+| `end_date`      | 2026-12-07                              |
+| `api_key`       | Environment variable                    |
+| Response format | JSON                                    |
+
+```{r}
+# Define API endpoint
+api_url <- "https://api.nasa.gov/neo/rest/v1/feed"
+
+# Define request parameters
+start_date <- "2026-12-01"
+end_date <- "2026-12-07"
+
+# Make API request
+response <- GET(
+  api_url,
+  query = list(
+    start_date = start_date,
+    end_date = end_date,
+    api_key = api_key
+  )
+)
+
+# Check response status
+stop_for_status(response)
+
+status_code(response)
+```
+
+## JSON Parsing
+
+```{r}
+# Extract and parse JSON response
+nasa_json <- fromJSON(
+  content(response, as = "text",
+          encoding = "UTF-8"),
+  flatten = TRUE
+)
+
+# Examine top-level fields
+names(nasa_json)
+
+# Total number of records
+nasa_json$element_count
+```
+
+**Combine asteroid records**
+
+```{r}
+asteroids_raw <- bind_rows(
+  nasa_json$near_earth_objects,
+  .id = "observation_date"
+)
+
+dim(asteroids_raw)
+
+glimpse(asteroids_raw)
+```
+
+## Data Cleaning and Transformation
+
+```{r}
+asteroids_selected <- asteroids_raw %>%
+  select(
+    observation_date,
+    id,
+    name,
+    is_potentially_hazardous_asteroid,
+    estimated_diameter.meters.estimated_diameter_min,
+    estimated_diameter.meters.estimated_diameter_max,
+    close_approach_data
+  )
+
+glimpse(asteroids_selected)
+```
+
+**Extract nested data**
+
+```{r}
+asteroids_unnested <- asteroids_selected %>%
+  unnest(close_approach_data)
+
+names(asteroids_unnested)
+```
+
+```{r}
+grep(
+  "velocity|distance",
+  names(asteroids_unnested),
+  value = TRUE
+)
+```
+
+**Tidy data frame**
+
+```{r}
+asteroids_clean <- asteroids_unnested %>%
+  transmute(
+    asteroid_id = id,
+    asteroid_name = name,
+    approach_date = as.Date(close_approach_date),
+    hazardous = is_potentially_hazardous_asteroid,
+    min_diameter_m =
+      estimated_diameter.meters.estimated_diameter_min,
+    max_diameter_m =
+      estimated_diameter.meters.estimated_diameter_max,
+    avg_diameter_m =
+      (min_diameter_m + max_diameter_m) / 2,
+    velocity_kmh =
+      as.numeric(relative_velocity.kilometers_per_hour),
+    miss_distance_km =
+      as.numeric(miss_distance.kilometers),
+    orbiting_body
+  ) %>%
+  filter(orbiting_body == "Earth") %>%
+  distinct() %>%
+  arrange(approach_date)
+
+glimpse(asteroids_clean)
+```
+
+**Inspect data**
+
+```{r}
+kable(head(asteroids_clean, 10), digits = 2)
+```
+
+### Data-cleaning decisions
+
+I selected relevant fields, excluded redundant units and metadata, and unnested the close-approach records. I converted dates and numeric strings to appropriate types, retained Earth approaches, and removed exact duplicate rows. The representative diameter is the midpoint of NASA’s minimum and maximum estimates, not a measured diameter. Each retained row represents an asteroid approach.
+
+## Data Quality Assessment
+
+```{r}
+# Check dimensions
+dim(asteroids_clean)
+
+# Check missing values
+colSums(is.na(asteroids_clean))
+
+# Check remaining duplicates
+sum(duplicated(asteroids_clean))
+
+# Examine hazard classifications
+asteroids_clean %>%
+  count(hazardous) %>%
+  kable()
+```
+
+**Data quality findings**
+
+After cleaning and transforming the original dataset, the resulting tidy data frame contains 38 asteroid approach records and 10 columns. All columns were checked for missing values, and no missing values were identified. Additionally, no duplicate records remained in the cleaned dataset. Therefore, all 38 original records were retained for further analysis.
+
+## Exploratory Data Analysis
+
+### Hazardous vs. non-hazardous asteroids
+
+```{r}
+hazard_summary <- asteroids_clean %>%
+  group_by(hazardous) %>%
+  summarise(
+    total_approaches = n(),
+    unique_asteroids = n_distinct(asteroid_id),
+    median_diameter_m = median(avg_diameter_m, na.rm = TRUE),
+    median_velocity_kmh = median(velocity_kmh, na.rm = TRUE),
+    median_distance_km = median(miss_distance_km, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+kable(hazard_summary, digits = 2)
+```
+
+### Five closest asteroid approaches
+
+```{r}
+closest_asteroids <- asteroids_clean %>%
+  arrange(miss_distance_km) %>%
+  select(
+    asteroid_name,
+    approach_date,
+    hazardous,
+    avg_diameter_m,
+    velocity_kmh,
+    miss_distance_km
+  ) %>%
+  slice_head(n = 5)
+
+kable(closest_asteroids, digits = 2)
+```
+
+## Visualization
+
+### Estimated diameter
+
+```{r}
+ggplot(asteroids_clean,
+       aes(x = factor(hazardous),
+           y = avg_diameter_m,
+           fill = factor(hazardous))) +
+  geom_boxplot() +
+  labs(
+    title = "Estimated Asteroid Diameter by Hazard Classification",
+    x = "Potentially Hazardous",
+    y = "Estimated Diameter (Meters)",
+    fill = "Hazardous"
+  ) +
+  theme_minimal()
+```
+
+### Relative velocity comparison
+
+```{r}
+ggplot(asteroids_clean,
+       aes(x = factor(hazardous),
+           y = velocity_kmh,
+           fill = factor(hazardous))) +
+  geom_boxplot() +
+  labs(
+    title = "Asteroid Velocity by Hazard Classification",
+    x = "Potentially Hazardous",
+    y = "Velocity (km/h)",
+    fill = "Hazardous"
+  ) +
+  theme_minimal()
+```
+
+### Diameter versus distance from Earth
+
+```{r}
+ggplot(asteroids_clean,
+       aes(x = miss_distance_km,
+           y = avg_diameter_m,
+           color = factor(hazardous))) +
+  geom_point(size = 3, alpha = 0.8) +
+  labs(
+    title = "Asteroid Diameter vs. Distance from Earth",
+    x = "Miss Distance (km)",
+    y = "Estimated Diameter (Meters)",
+    color = "Hazardous"
+  ) +
+  theme_minimal()
+```
+
+## Findings
+
+In the API response retrieved for the selected seven-day period, 38 near-Earth asteroids were identified, of which five (13.16%) were classified as potentially hazardous.
+
+The potentially hazardous asteroids had a median estimated diameter of 284 meters, compared to 79.7 meters for non-hazardous asteroids. This indicates that potentially hazardous asteroids in this dataset were approximately 3.56 times larger.
+
+The median miss distance for potentially hazardous asteroids was approximately 13 million kilometers, compared to 37.94 million kilometers for non-hazardous asteroids. However, the median relative velocity of potentially hazardous asteroids was slightly lower than that of non-hazardous asteroids.
+
+Interestingly, the asteroid that passed closest to Earth, (2019 XF2), was not classified as potentially hazardous. It had an estimated diameter of 16.4 meters and passed approximately 1.19 million kilometers from Earth on December 4, 2026. This demonstrates that proximity alone does not determine an asteroid's hazard classification.
+
+## Limitations
+
+NASA may revise its orbital estimates, so future API requests may return different values. The analysis is limited to a seven-day period and a relatively small sample of 38 asteroids, with only five classified as potentially hazardous. Therefore, the results may not be representative of all near-Earth asteroids. Additionally, asteroid diameters are estimated rather than exact measurements. A potentially hazardous classification does not necessarily indicate that an asteroid will collide with Earth.
+
+## Conclusion
+
+The analysis suggests that potentially hazardous asteroids within the selected period were generally larger and passed closer to Earth, but were not necessarily traveling faster than non-hazardous asteroids. Through this assignment, I was able to authenticate with a public API, retrieve and parse JSON data, transform nested data into a tidy data frame, and perform exploratory data analysis using R.
+
+## References
+
+- NASA. (n.d.). NASA Open APIs: Near Earth Object Web Service (NeoWs). <https://api.nasa.gov/>
+
+- Wickham, H. (n.d.). httr Quickstart Guide. <https://cran.r-project.org/web/packages/httr/vignettes/quickstart.html>
+
+## AI Acknowledgment
+
+OpenAI's ChatGPT was used to assist with API selection, R code development, JSON parsing, data transformation, troubleshooting, visualization, and interpretation of the results. I executed the code, reviewed the output, and take responsibility for the final submitted work.
